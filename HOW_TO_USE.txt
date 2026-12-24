@@ -1,0 +1,86 @@
+================================================================================
+BusinessSaver - Phase 1 Complete User Guide (Easy Double-Click Edition)
+================================================================================
+
+BusinessSaver is 100% free, local, and portable. No Node.js, no cloud account,
+and no paid database setup is needed.
+
+--------------------------------------------------------------------------------
+1. HOW TO RUN BUSINESSSAVER ON THIS PC
+--------------------------------------------------------------------------------
+Option A (Full Live Camera + Dashboard):
+  1. Double-click:  2_START_BUSINESSSAVER.bat
+  2. It starts the server, opens http://127.0.0.1:8000 in your web browser,
+     and starts the live AI camera detector in a second window.
+  3. On the web page, create a manager account (or sign in) to view the live
+     floor dashboard.
+  4. To stop: press 'q' in the camera preview window, then close the server
+     window.
+
+Option B (Dashboard Only - No Webcam Needed):
+  1. Double-click:  3_START_DASHBOARD_ONLY.bat
+  2. It starts only the server and opens http://127.0.0.1:8000 in your browser.
+  3. Use the "Demo Simulator" buttons on the dashboard ("Add Demo Seat",
+     "Simulate Yellow Idle", "Simulate Red Away", "Toggle Break", "Reset Demo")
+     to demonstrate multiple seats, all three colors, and the >15% break alert.
+
+Manager Account Password Rule:
+  - Must be 8 to 20 characters long
+  - Must include at least 1 uppercase letter, 1 lowercase letter,
+    1 number, and 1 special character (example: Manager@2026)
+
+--------------------------------------------------------------------------------
+2. HOW TO MOVE BUSINESSSAVER TO A USB DRIVE & RUN ON A UNIVERSITY LAPTOP
+--------------------------------------------------------------------------------
+1. Copy the ENTIRE "BusinessSaver" folder onto your USB drive,
+   EXCEPT the ".venv" folder (skipping .venv makes copying fast and keeps it
+   compatible with the new laptop).
+2. Paste the "BusinessSaver" folder onto the university laptop (for example,
+   onto the Desktop).
+3. Make sure Python 3.12 is installed on the university laptop.
+4. Double-click:  1_SETUP_ON_NEW_LAPTOP.bat
+   (Run this ONCE on the new laptop. It creates a fresh .venv and installs
+   all packages from requirements.txt, then says "Setup Complete!").
+5. Double-click:  2_START_BUSINESSSAVER.bat
+   (Or 3_START_DASHBOARD_ONLY.bat if no webcam is connected).
+
+--------------------------------------------------------------------------------
+3. HOW TO CHANGE "camera_source" IN config.json
+--------------------------------------------------------------------------------
+Open config.json in Notepad and change the "camera_source" value to match
+your camera or test video:
+
+  A) Built-in Laptop Webcam:
+     "camera_source": "0"
+
+  B) External USB Webcam:
+     "camera_source": "1"
+     (Try "2" if multiple cameras are plugged in)
+
+  C) Phone Camera (over Wi-Fi):
+     1. Install a free IP camera app on your phone (e.g., "IP Webcam" on Android).
+     2. Connect both your phone and laptop to the same Wi-Fi network.
+     3. Start the stream in the app and paste its HTTP URL into config.json:
+        "camera_source": "http://192.168.1.50:8080/video"
+
+  D) CCTV / IP Camera (RTSP Stream):
+     "camera_source": "rtsp://username:password@192.168.1.100:554/stream1"
+     (Or without password if open: "rtsp://192.168.1.100:554/stream1")
+
+  E) Local Test Video (.mp4 file):
+     1. Put your video (for example, sample.mp4) inside the BusinessSaver folder.
+     2. Set "camera_source" to the filename (or relative path):
+        "camera_source": "sample.mp4"
+     - The video loops automatically until you press 'q'.
+
+--------------------------------------------------------------------------------
+4. OTHER SETTINGS IN config.json
+--------------------------------------------------------------------------------
+- "seat_id": Name of the workstation shown on the dashboard (default: "Seat-01").
+- "server_url": Backend server address (default: "http://127.0.0.1:8000").
+- "demo_mode":
+    true  = Fast timings for evaluation (5s idle -> YELLOW, 10s -> RED)
+    false = Real office timings (180s idle -> YELLOW, 480s -> RED)
+- "frame_purge_seconds": Max seconds a raw frame stays in RAM (default: 5).
+                         0 frames are ever saved to disk.
+================================================================================

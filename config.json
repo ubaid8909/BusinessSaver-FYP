@@ -1,0 +1,9 @@
+{
+  "camera_source": "http://192.168.0.105:8080/video",
+  "seat_id": "Seat-01",
+  "server_url": "http://127.0.0.1:8000",
+  "demo_mode": true,
+  "frame_purge_seconds": 5,
+  "person_confidence": 0.5,
+  "object_confidence": 0.35
+}

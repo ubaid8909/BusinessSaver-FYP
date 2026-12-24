@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BusinessSaver — Live Privacy-First Floor Dashboard</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <!-- ===================================================================
+       AUTH SCREEN (Login & Manager Sign Up)
+       =================================================================== -->
+  <main id="auth-view" class="auth-shell">
+    <section class="auth-card" aria-label="Manager Authentication">
+      <div class="auth-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <span class="dot dot-green"></span>
+          <span class="dot dot-yellow"></span>
+          <span class="dot dot-red"></span>
+        </div>
+        <div>
+          <h1>BusinessSaver</h1>
+          <p class="subtitle">Privacy-First Floor Activity Monitor</p>
+        </div>
+      </div>
+
+      <div class="privacy-strip">
+        <span class="shield-icon" aria-hidden="true">&#128274;</span>
+        <span>100% Local Processing &bull; 0 Frames Saved &bull; Daily Rotating Hash IDs</span>
+      </div>
+
+      <div class="auth-tabs" role="tablist">
+        <button
+          id="tab-login"
+          class="tab-btn active"
+          type="button"
+          role="tab"
+          aria-selected="true"
+        >
+          Sign In
+        </button>
+        <button
+          id="tab-register"
+          class="tab-btn"
+          type="button"
+          role="tab"
+          aria-selected="false"
+        >
+          Create Account
+        </button>
+      </div>
+
+      <div id="auth-error" class="alert-box alert-error hidden" role="alert"></div>
+      <div id="auth-success" class="alert-box alert-success hidden" role="status"></div>
+
+      <!-- Login Form -->
+      <form id="login-form" class="auth-form" novalidate>
+        <div class="field">
+          <label for="login-email">Email</label>
+          <input
+            id="login-email"
+            type="email"
+            placeholder="Enter your work email"
+            autocomplete="email"
+            required
+          />
+        </div>
+
+        <div class="field">
+          <label for="login-password">Password</label>
+          <div class="password-wrap">
+            <input
+              id="login-password"
+              type="password"
+              placeholder="Enter your password"
+              autocomplete="current-password"
+              required
+            />
+            <button
+              type="button"
+              class="toggle-pw"
+              data-target="login-password"
+              aria-label="Show password"
+              title="Show password"
+            >
+              <svg class="icon-eye" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                <circle cx="12" cy="12" r="3"></circle>
+              </svg>
+              <svg class="icon-eye-off hidden" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path>
+                <line x1="1" y1="1" x2="23" y2="23"></line>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <button id="login-submit" class="btn btn-primary btn-full" type="submit">
+          Sign In to Floor Dashboard
+        </button>
+      </form>
+
+      <!-- Register Form -->
+      <form id="register-form" class="auth-form hidden" novalidate>
+        <div class="field">
+          <label for="reg-name">Full Name</label>
+          <input
+            id="reg-name"
+            type="text"
+            placeholder="Alex Manager"
+            autocomplete="name"
+            minlength="2"
+            maxlength="100"
+            required
+          />
+        </div>
+
+        <div class="field">
+          <label for="reg-email">Email Address</label>
+          <input
+            id="reg-email"
+            type="email"
+            placeholder="alex@businesssaver.local"
+            autocomplete="email"
+            required
+          />
+        </div>
+
+        <div class="field">
+          <label for="reg-password">Password</label>
+          <div class="password-wrap">
+            <input
+              id="reg-password"
+              type="password"
+              placeholder="Create a strong password"
+              autocomplete="new-password"
+              minlength="8"
+              maxlength="20"
+              required
+            />
+            <button
+              type="button"
+              class="toggle-pw"
+              data-target="reg-password"
+              aria-label="Show password"
+              title="Show password"
+            >
+              <svg class="icon-eye" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                <circle cx="12" cy="12" r="3"></circle>
+              </svg>
+              <svg class="icon-eye-off hidden" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path>
+                <line x1="1" y1="1" x2="23" y2="23"></line>
+              </svg>
+            </button>
+          </div>
+          <p class="field-hint">
+            Must be <strong>8 to 20 characters</strong> with at least one
+            <strong>uppercase</strong>, <strong>lowercase</strong>,
+            <strong>number</strong>, and <strong>special character</strong> (e.g.
+            <code>Manager@2026</code>).
+          </p>
+          <ul id="pw-rules" class="pw-checklist" aria-live="polite">
+            <li data-rule="length">8–20 characters</li>
+            <li data-rule="upper">Uppercase letter (A–Z)</li>
+            <li data-rule="lower">Lowercase letter (a–z)</li>
+            <li data-rule="digit">Number (0–9)</li>
+            <li data-rule="special">Special character (!@#$...)</li>
+          </ul>
+        </div>
+
+        <button id="register-submit" class="btn btn-primary btn-full" type="submit">
+          Create Manager Account
+        </button>
+      </form>
+    </section>
+  </main>
+
+  <!-- ===================================================================
+       LIVE FLOOR DASHBOARD
+       =================================================================== -->
+  <div id="dashboard-view" class="dash-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-mark small" aria-hidden="true">
+          <span class="dot dot-green"></span>
+          <span class="dot dot-yellow"></span>
+          <span class="dot dot-red"></span>
+        </div>
+        <div>
+          <div class="topbar-title-row">
+            <h2>BusinessSaver Floor</h2>
+            <span class="phase-pill">Phase 1 Live</span>
+          </div>
+          <p class="topbar-sub">Supportive traffic-light team awareness</p>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="privacy-badge" title="Raw video frames stay in RAM only and are never saved to disk">
+          <span aria-hidden="true">&#128737;</span>
+          <span>0 frames saved</span>
+        </div>
+
+        <div id="ws-indicator" class="ws-pill ws-connecting" title="Live WebSocket status">
+          <span class="ws-dot"></span>
+          <span id="ws-text">Connecting...</span>
+        </div>
+
+        <div class="user-chip">
+          <span id="user-display">Manager</span>
+          <button id="logout-btn" class="btn btn-ghost btn-sm" type="button">
+            Logout
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <div class="container">
+      <!-- >15% Simultaneous Break Alert Banner -->
+      <section
+        id="break-alert-banner"
+        class="break-alert-banner hidden"
+        role="alert"
+        aria-live="assertive"
+      >
+        <div class="break-alert-icon" aria-hidden="true">&#9888;</div>
+        <div class="break-alert-body">
+          <strong>Simultaneous Break Threshold Exceeded (&gt; 15%)</strong>
+          <p id="break-alert-text"></p>
+        </div>
+      </section>
+
+      <!-- Floor KPI Summary Cards -->
+      <section class="kpi-grid" aria-label="Floor Summary">
+        <article class="kpi-card">
+          <span class="kpi-label">Monitored Seats</span>
+          <strong id="kpi-total" class="kpi-value">0</strong>
+          <span class="kpi-sub">Active workstations</span>
+        </article>
+
+        <article class="kpi-card">
+          <span class="kpi-label">Agent Utilization Rate %</span>
+          <strong id="kpi-utilization" class="kpi-value">0.0%</strong>
+          <span class="kpi-sub">Target: 75-85%</span>
+        </article>
+
+        <article class="kpi-card kpi-traffic">
+          <span class="kpi-label">Traffic-Light Breakdown</span>
+          <div class="traffic-counts">
+            <span class="t-count t-green">
+              <i class="dot dot-green"></i>
+              <strong id="kpi-green">0</strong> Green
+            </span>
+            <span class="t-count t-yellow">
+              <i class="dot dot-yellow"></i>
+              <strong id="kpi-yellow">0</strong> Yellow
+            </span>
+            <span class="t-count t-red">
+              <i class="dot dot-red"></i>
+              <strong id="kpi-red">0</strong> Red
+            </span>
+          </div>
+          <span class="kpi-sub" id="kpi-updated">Waiting for live updates</span>
+        </article>
+
+        <article id="kpi-break-card" class="kpi-card">
+          <div class="kpi-break-head">
+            <span class="kpi-label">Simultaneous Breaks</span>
+            <span id="kpi-break-badge" class="break-rate-pill break-green">0.0% &bull; GREEN</span>
+          </div>
+          <div class="kpi-break-row">
+            <strong id="kpi-break-count" class="kpi-value">0 / 0</strong>
+            <span id="kpi-breaks-honored" class="kpi-sub breaks-honored-text">Breaks Honored: 0</span>
+          </div>
+          <div class="progress-track" aria-hidden="true">
+            <div id="break-progress-bar" class="progress-fill break-green" style="width: 0%"></div>
+            <div class="threshold-marker" title="15% alert threshold"></div>
+          </div>
+          <span class="kpi-sub">&le;10% Green &bull; 11–15% Yellow &bull; &gt;15% Red</span>
+        </article>
+      </section>
+
+      <!-- Demo Simulator Toolbar for University Evaluation -->
+      <section class="demo-toolbar" aria-label="Demo Simulator Controls">
+        <div class="demo-info">
+          <span class="demo-tag">Demo Simulator</span>
+          <span class="demo-desc">
+            Test multiple seats, traffic-light states &amp; break alerts without extra cameras
+          </span>
+        </div>
+        <div class="demo-actions">
+          <button id="btn-demo-add" class="btn btn-secondary btn-sm" type="button">
+            + Add Demo Seat
+          </button>
+          <button id="btn-demo-yellow" class="btn btn-warn btn-sm" type="button">
+            Simulate Yellow Idle
+          </button>
+          <button id="btn-demo-red" class="btn btn-danger btn-sm" type="button">
+            Simulate Red Away
+          </button>
+          <button id="btn-demo-reset" class="btn btn-ghost btn-sm" type="button">
+            Reset Demo
+          </button>
+        </div>
+      </section>
+
+      <div id="toast-bar" class="toast-bar hidden" role="status"></div>
+
+      <!-- Supportive Check-In Note Panel (opens when clicking a RED seat card) -->
+      <section
+        id="checkin-panel"
+        class="checkin-panel hidden"
+        aria-label="Supportive Check-In Note"
+      >
+        <div class="checkin-panel-head">
+          <div class="checkin-panel-title">
+            <span class="status-badge RED">
+              <i class="dot dot-red"></i>
+              Supportive Check-In
+            </span>
+            <h3 id="checkin-panel-seat">Seat-01</h3>
+            <span id="checkin-panel-meta" class="checkin-meta">Away from Desk</span>
+          </div>
+          <button
+            id="checkin-close"
+            class="btn btn-ghost btn-sm"
+            type="button"
+            aria-label="Close check-in panel"
+          >
+            Close
+          </button>
+        </div>
+
+        <p id="checkin-panel-guidance" class="checkin-guidance"></p>
+
+        <div class="checkin-note-row">
+          <input
+            id="checkin-note-input"
+            type="text"
+            class="checkin-input"
+            placeholder="Optional supportive note (e.g., Checked in kindly — offered assistance or a quick break)"
+          />
+          <button id="checkin-save-btn" class="btn btn-secondary btn-sm" type="button">
+            Save Check-In Note
+          </button>
+          <button id="checkin-break-btn" class="btn btn-primary btn-sm" type="button">
+            Authorize Break
+          </button>
+        </div>
+        <p id="checkin-saved-note" class="checkin-saved-note hidden"></p>
+      </section>
+
+      <!-- Workstation Grid -->
+      <section aria-label="Live Workstation Cards">
+        <div id="empty-floor" class="empty-state">
+          <div class="empty-icon" aria-hidden="true">&#128247;</div>
+          <h3>No Active Workstations Yet</h3>
+          <p>
+            Start the camera detector (<code>2_START_BUSINESSSAVER.bat</code>) or click
+            <strong>+ Add Demo Seat</strong> above to preview the live traffic-light floor.
+          </p>
+        </div>
+
+        <div id="seats-grid" class="seats-grid"></div>
+      </section>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
