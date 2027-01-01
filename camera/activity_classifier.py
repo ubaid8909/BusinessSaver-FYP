@@ -4,8 +4,7 @@ Outputs:
 - GREEN ("Seated-Active"): Person sitting upright and facing the monitor
   (even if hands stay still on keyboard or reading the screen).
 - YELLOW (3s demo / 15s prod): Distracted posture or object detected:
-  "Leaning / Head Down", "Looking Away / Turned",
-  "Using Mobile Phone", or "Reading Book".
+  "Leaning / Head Down", "Looking Away / Turned", or "Using Mobile Phone".
 - RED: No person detected for 3 consecutive seconds ("Away from Desk"), or
   continuously in any distracted YELLOW state for 10s (demo) / 480s (prod).
 
@@ -156,7 +155,6 @@ class ActivityClassifier(BaseActivityClassifier):
     REASON_HEAD_DOWN = "Leaning / Head Down"
     REASON_LOOKING_AWAY = "Looking Away / Turned"
     REASON_USING_PHONE = "Using Mobile Phone"
-    REASON_READING_BOOK = "Reading Book"
     REASON_BRIEFLY_AWAY = "Briefly away"
     REASON_AWAY = "Away from Desk"
 
@@ -191,7 +189,6 @@ class ActivityClassifier(BaseActivityClassifier):
         self._away_since: Optional[float] = None
 
         self._phone_timer = _ContinuousConditionTimer()
-        self._book_timer = _ContinuousConditionTimer()
         self._head_down_timer = _ContinuousConditionTimer()
         self._looking_away_timer = _ContinuousConditionTimer()
         self._distracted_timer = _ContinuousConditionTimer()
@@ -210,7 +207,6 @@ class ActivityClassifier(BaseActivityClassifier):
         self._baseline_shoulder_width = None
         self._away_since = None
         self._phone_timer.reset()
-        self._book_timer.reset()
         self._head_down_timer.reset()
         self._looking_away_timer.reset()
         self._distracted_timer.reset()
@@ -266,12 +262,20 @@ class ActivityClassifier(BaseActivityClassifier):
         self,
         keypoints: np.ndarray,
         eye_mid_y: Optional[float] = None,
+        monitor_detected: bool = False,
+        monitor_dx: float = 0.0,
+        monitor_dy: float = 0.0,
     ) -> Tuple[bool, bool, str]:
-        """Evaluate upright facing-monitor vs head-down or looking-away posture.
+        """Evaluate monitor-facing vs head-down or looking-away posture.
+
+        When a monitor (tv/laptop) is detected in the frame, checks whether the
+        person's head is turned toward that monitor. When no monitor is visible,
+        falls back smoothly to the front-facing check.
 
         Returns:
             (head_down_now, looking_away_now, debug_hint)
         """
+        del monitor_dy  # reserved for future vertical gaze tuning
         vis = self.min_visibility
         nose = keypoints[0]
         l_ear = keypoints[1]
@@ -333,7 +337,46 @@ class ActivityClassifier(BaseActivityClassifier):
                 if pitch_drop > 0.24 * sh_width:
                     return True, False, f"Head pitch {pitch_drop / sh_width:.2f}>0.24"
 
-            # --- Check Looking Away / Turned / Leaning Far Back ---
+            # --- Monitor-facing mode when monitor is laterally offset ---
+            if monitor_detected and abs(monitor_dx) >= 0.12:
+                if not nose_vis and (l_ear_vis or r_ear_vis):
+                    return False, True, "Turned backward away from monitor"
+
+                monitor_dir = 1.0 if monitor_dx > 0.0 else -1.0
+                ear_ref_x: Optional[float] = None
+                if l_ear_vis and r_ear_vis:
+                    ear_ref_x = 0.5 * (float(l_ear[0]) + float(r_ear[0]))
+                elif l_ear_vis:
+                    ear_ref_x = float(l_ear[0])
+                elif r_ear_vis:
+                    ear_ref_x = float(r_ear[0])
+
+                yaw_ear = (
+                    (float(nose[0]) - ear_ref_x)
+                    if (nose_vis and ear_ref_x is not None)
+                    else 0.0
+                )
+                yaw_sh = (float(nose[0]) - sh_mid_x) if nose_vis else 0.0
+
+                if ear_ref_x is not None and (yaw_ear * monitor_dir) < -0.015:
+                    return False, True, "Head turned away from monitor"
+                if sh_horiz >= 0.06 and ((yaw_sh * monitor_dir) / sh_horiz) <= -0.22:
+                    return False, True, "Looking away from monitor"
+                if (
+                    abs(monitor_dx) >= 0.25
+                    and l_ear_vis
+                    and r_ear_vis
+                    and sh_horiz >= 0.12
+                    and (yaw_sh * monitor_dir) <= 0.02
+                    and (yaw_ear * monitor_dir) <= 0.005
+                ):
+                    return False, True, "Not facing side monitor"
+                if sh_width < 0.07:
+                    return False, True, f"Far from desk (sw={sh_width:.2f})"
+
+                return False, False, "Facing detected monitor"
+
+            # --- Front-facing check (aligned monitor or no monitor fallback) ---
             # 2a. Nose shifted horizontally close to or past either shoulder
             if nose_vis and sh_horiz >= 0.06:
                 offset_ratio = abs(float(nose[0]) - sh_mid_x) / sh_horiz
@@ -362,8 +405,8 @@ class ActivityClassifier(BaseActivityClassifier):
                         asym = min(d_l, d_r) / max(d_l, d_r, 1e-5)
                         if asym < 0.20:
                             return False, True, f"Side-profile (asym {asym:.2f})"
-            elif l_ear_vis != r_ear_vis:
-                # Nose occluded while one ear clearly visible -> turned away
+            elif l_ear_vis != r_ear_vis or (l_ear_vis and r_ear_vis):
+                # Nose occluded while ear(s) visible -> turned backward/away
                 return False, True, "Head turned away"
 
             # 2c. Chair / torso turned strongly sideways or person far back
@@ -394,7 +437,8 @@ class ActivityClassifier(BaseActivityClassifier):
                     0.99 * self._baseline_shoulder_width + 0.01 * sh_width
                 )
 
-            return False, False, "Upright & facing monitor"
+            hint = "Facing detected monitor" if monitor_detected else "Upright & facing monitor"
+            return False, False, hint
 
         # Case 2: Only one shoulder visible (strong side turn or partial view)
         if l_sh_vis or r_sh_vis:
@@ -403,6 +447,18 @@ class ActivityClassifier(BaseActivityClassifier):
                 return True, False, "Face landmarks dropped"
             if nose_vis and float(nose[1]) >= float(sh_pt[1]) - 0.03:
                 return True, False, "Head at/below shoulder"
+            if monitor_detected and abs(monitor_dx) >= 0.12:
+                if not nose_vis:
+                    return False, True, "Turned backward away from monitor"
+                monitor_dir = 1.0 if monitor_dx > 0.0 else -1.0
+                ear_ref_x = (
+                    float(l_ear[0])
+                    if l_ear_vis
+                    else (float(r_ear[0]) if r_ear_vis else float(sh_pt[0]))
+                )
+                if ((float(nose[0]) - ear_ref_x) * monitor_dir) >= -0.015:
+                    return False, False, "Facing monitor (side view)"
+                return False, True, "Turned away from monitor"
             return False, True, "Turned (1 shoulder visible)"
 
         # Case 3: Neither shoulder visible while YOLO sees person
@@ -426,7 +482,9 @@ class ActivityClassifier(BaseActivityClassifier):
         landmarks: Any = None,
         timestamp: Optional[float] = None,
         phone_detected: bool = False,
-        book_detected: bool = False,
+        monitor_detected: bool = False,
+        monitor_dx: float = 0.0,
+        monitor_dy: float = 0.0,
     ) -> ActivityResult:
         """Classify current frame as GREEN, YELLOW, or RED."""
         now = time.monotonic() if timestamp is None else float(timestamp)
@@ -437,7 +495,6 @@ class ActivityClassifier(BaseActivityClassifier):
             self._smoothed_keypoints = None
             self._prev_keypoints = None
             self._phone_timer.reset()
-            self._book_timer.reset()
             self._head_down_timer.reset()
             self._looking_away_timer.reset()
             self._distracted_timer.reset()
@@ -509,7 +566,11 @@ class ActivityClassifier(BaseActivityClassifier):
 
             eye_mid_y = self._extract_eye_mid_y(landmarks)
             head_down_now, looking_away_now, posture_hint = self._analyze_posture(
-                smoothed_keypoints, eye_mid_y=eye_mid_y
+                smoothed_keypoints,
+                eye_mid_y=eye_mid_y,
+                monitor_detected=bool(monitor_detected),
+                monitor_dx=float(monitor_dx),
+                monitor_dy=float(monitor_dy),
             )
             self._prev_keypoints = smoothed_keypoints.copy()
         else:
@@ -518,22 +579,17 @@ class ActivityClassifier(BaseActivityClassifier):
             posture_hint = "Face/pose landmarks missing"
 
         phone_active = bool(phone_detected)
-        book_active = bool(book_detected)
 
         phone_seconds = self._phone_timer.update(phone_active, now)
-        book_seconds = self._book_timer.update(book_active, now)
         head_down_seconds = self._head_down_timer.update(head_down_now, now)
         looking_away_seconds = self._looking_away_timer.update(looking_away_now, now)
 
-        any_distracted = (
-            phone_active or book_active or head_down_now or looking_away_now
-        )
+        any_distracted = phone_active or head_down_now or looking_away_now
         distracted_seconds = self._distracted_timer.update(any_distracted, now)
 
         # Resolve highest-priority active distraction label and hint
         candidates = (
             (self.REASON_USING_PHONE, phone_active, phone_seconds, "Phone conf >= 0.35"),
-            (self.REASON_READING_BOOK, book_active, book_seconds, "Book conf >= 0.35"),
             (self.REASON_HEAD_DOWN, head_down_now, head_down_seconds, posture_hint),
             (self.REASON_LOOKING_AWAY, looking_away_now, looking_away_seconds, posture_hint),
         )

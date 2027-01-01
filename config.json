@@ -5,5 +5,11 @@
   "demo_mode": true,
   "frame_purge_seconds": 5,
   "person_confidence": 0.5,
-  "object_confidence": 0.35
+  "object_confidence": 0.35,
+  "monitor_roi": [
+    0.2422,
+    0.4792,
+    0.5172,
+    0.8917
+  ]
 }
