@@ -1,13 +1,15 @@
-"""Main BusinessSaver Phase 1 detector pipeline.
+"""Main BusinessSaver detector pipeline (Phase 2 / US-09 monitor-facing update).
 
 Combines:
 - CameraSource (background latest-frame grabber for live streams; frame-by-frame for .mp4)
 - Frame resizing to max 640px width before AI inference
-- YOLOv8n (yolov8n.pt, imgsz=320, every 3rd frame) for person, cell phone (67), book (73)
+- YOLOv8n (yolov8n.pt, imgsz=320, every 3rd frame) for person (0), tv (62),
+  laptop (63), and cell phone (67)
 - MediaPipe Pose (13 upper-body keypoints via installed MediaPipe API)
 - PrivacyManager (daily-rotating SHA-256 ID, RAM-only buffer purged <= 5s)
 - Privacy-safe preview (skeleton drawn only on shoulders, elbows, and wrists)
-- ActivityClassifier (facing-monitor GREEN vs distracted YELLOW / away RED)
+- ActivityClassifier (monitor-facing GREEN vs distracted YELLOW / away RED,
+  with automatic fallback to front-facing check when no monitor is visible)
 - Non-blocking background JSON status reporting to server_url
 """
 
@@ -20,7 +22,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional, Sequence, Tuple
+from typing import Any, Optional, Sequence, Tuple, Union
 
 import cv2
 import mediapipe as mp
@@ -38,7 +40,13 @@ from camera.activity_classifier import (
     UPPER_BODY_KEYPOINT_INDICES,
     extract_pose_keypoints,
 )
-from camera.camera_source import CameraSource, PROJECT_ROOT, load_config
+from camera.camera_source import (
+    CameraSource,
+    PROJECT_ROOT,
+    load_config,
+    parse_monitor_roi,
+    save_monitor_roi,
+)
 from camera.privacy import PrivacyManager, anonymize_and_purge_frame
 
 YOLO_MODEL_PATH = PROJECT_ROOT / "yolov8n.pt"
@@ -53,6 +61,16 @@ MAX_INFERENCE_WIDTH = 640
 YOLO_IMGSZ = 320
 YOLO_DETECT_INTERVAL = 3
 STATUS_POST_INTERVAL_SECONDS = 0.5
+DETECTOR_WINDOW_NAME = "BusinessSaver - Live Monitor"
+
+# Interior screen-brightness & stability tuning for select_primary_monitor
+BRIGHT_PIXEL_LUMINANCE_THRESHOLD = 75
+MIN_SCREEN_MEAN_BRIGHTNESS = 45.0
+MIN_SCREEN_BRIGHT_RATIO = 0.20
+MONITOR_INNER_KEEP_RATIO = 0.70
+MONITOR_SMOOTHING_ALPHA = 0.35
+MONITOR_SWITCH_CONFIRMATIONS = 3
+MONITOR_DROPOUT_HOLD_UPDATES = 2
 
 # Enforced YOLOv8n minimum confidence thresholds
 MIN_PERSON_CONFIDENCE = 0.50
@@ -60,16 +78,21 @@ MIN_OBJECT_CONFIDENCE = 0.35
 
 # Built-in YOLOv8n COCO class IDs
 PERSON_CLASS_ID = 0
+TV_CLASS_ID = 62
+LAPTOP_CLASS_ID = 63
 CELL_PHONE_CLASS_ID = 67
-BOOK_CLASS_ID = 73
+MONITOR_CLASS_LABELS = {
+    TV_CLASS_ID: "tv",
+    LAPTOP_CLASS_ID: "laptop",
+}
 DISTRACTED_OBJECT_CLASS_LABELS = {
     CELL_PHONE_CLASS_ID: "cell phone",
-    BOOK_CLASS_ID: "book",
 }
 DETECTED_COCO_CLASSES = [
     PERSON_CLASS_ID,
+    TV_CLASS_ID,
+    LAPTOP_CLASS_ID,
     CELL_PHONE_CLASS_ID,
-    BOOK_CLASS_ID,
 ]
 
 # Privacy-preserving preview skeleton: ONLY shoulders, elbows, and wrists (no face).
@@ -109,6 +132,7 @@ class SceneDetections:
 
     person_box: Optional[Tuple[int, int, int, int, float]]
     objects: Tuple[DetectedObject, ...]
+    monitors: Tuple[DetectedObject, ...] = ()
 
 
 def ensure_pose_model(model_path: Path = POSE_MODEL_PATH) -> Path:
@@ -228,21 +252,22 @@ def detect_scene_objects(
     object_conf_threshold: float = MIN_OBJECT_CONFIDENCE,
     imgsz: int = YOLO_IMGSZ,
 ) -> SceneDetections:
-    """Detect the primary person plus cell phone (67) and book (73) in one pass."""
+    """Detect the primary person, monitors (tv=62, laptop=63), and cell phone (67)."""
     effective_person_conf = max(MIN_PERSON_CONFIDENCE, float(person_conf_threshold))
     effective_object_conf = max(MIN_OBJECT_CONFIDENCE, float(object_conf_threshold))
     min_conf = min(effective_person_conf, effective_object_conf)
     results = _run_yolo_predict(yolo_model, frame, min_conf=min_conf, imgsz=imgsz)
     if not results:
-        return SceneDetections(person_box=None, objects=())
+        return SceneDetections(person_box=None, objects=(), monitors=())
 
     boxes = results[0].boxes
     if boxes is None or len(boxes) == 0:
-        return SceneDetections(person_box=None, objects=())
+        return SceneDetections(person_box=None, objects=(), monitors=())
 
     best_person: Optional[Tuple[int, int, int, int, float]] = None
     best_person_conf = -1.0
     detected_objects: list[DetectedObject] = []
+    detected_monitors: list[DetectedObject] = []
 
     cls_list = boxes.cls.tolist()
     conf_list = boxes.conf.tolist()
@@ -266,8 +291,21 @@ def detect_scene_objects(
                     conf=conf,
                 )
             )
+        elif cls_id in MONITOR_CLASS_LABELS and conf >= effective_object_conf:
+            detected_monitors.append(
+                DetectedObject(
+                    class_id=cls_id,
+                    label=MONITOR_CLASS_LABELS[cls_id],
+                    box=(x1, y1, x2, y2),
+                    conf=conf,
+                )
+            )
 
-    return SceneDetections(person_box=best_person, objects=tuple(detected_objects))
+    return SceneDetections(
+        person_box=best_person,
+        objects=tuple(detected_objects),
+        monitors=tuple(detected_monitors),
+    )
 
 
 def detect_person_yolo(
@@ -301,7 +339,7 @@ def is_object_near_person(
     object_box: Tuple[int, int, int, int],
     person_box: Optional[Tuple[int, int, int, int, float]],
 ) -> bool:
-    """Return True if a detected phone or book is within or close to the person box."""
+    """Return True if a detected cell phone is within or close to the person box."""
     if person_box is None:
         return False
 
@@ -315,21 +353,404 @@ def is_object_near_person(
 
 
 is_phone_near_person = is_object_near_person
-is_book_near_person = is_object_near_person
+
+
+def _box_area(box: Tuple[int, int, int, int]) -> int:
+    """Return non-negative pixel area of an (x1, y1, x2, y2) box."""
+    return max(0, box[2] - box[0]) * max(0, box[3] - box[1])
+
+
+def _box_iou(
+    box_a: Tuple[int, int, int, int], box_b: Tuple[int, int, int, int]
+) -> float:
+    """Return Intersection-over-Union in [0.0, 1.0] for two pixel boxes."""
+    ix1 = max(box_a[0], box_b[0])
+    iy1 = max(box_a[1], box_b[1])
+    ix2 = min(box_a[2], box_b[2])
+    iy2 = min(box_a[3], box_b[3])
+    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    if inter <= 0:
+        return 0.0
+    union = _box_area(box_a) + _box_area(box_b) - inter
+    return float(inter / union) if union > 0 else 0.0
+
+
+def _boxes_are_same_region(
+    box_a: Tuple[int, int, int, int],
+    box_b: Tuple[int, int, int, int],
+    frame_shape: Tuple[int, ...] = (),
+) -> bool:
+    """Return True if two boxes represent the same screen region."""
+    if _box_iou(box_a, box_b) >= 0.30:
+        return True
+    if len(frame_shape) >= 2 and frame_shape[0] > 0 and frame_shape[1] > 0:
+        diag = float(np.hypot(frame_shape[1], frame_shape[0]))
+        ax = 0.5 * (box_a[0] + box_a[2])
+        ay = 0.5 * (box_a[1] + box_a[3])
+        bx = 0.5 * (box_b[0] + box_b[2])
+        by = 0.5 * (box_b[1] + box_b[3])
+        if diag > 0.0 and float(np.hypot(ax - bx, ay - by)) <= 0.12 * diag:
+            return True
+    return False
+
+
+def measure_box_screen_brightness(
+    frame: Optional[np.ndarray],
+    box: Tuple[int, int, int, int],
+    inner_keep_ratio: float = MONITOR_INNER_KEEP_RATIO,
+    bright_threshold: int = BRIGHT_PIXEL_LUMINANCE_THRESHOLD,
+) -> Tuple[float, float]:
+    """Measure (mean_luminance, bright_pixel_ratio) inside the inner 70% of box.
+
+    Uses only the transient RAM crop and never saves anything to disk.
+    """
+    if frame is None or frame.ndim < 2:
+        return 0.0, 0.0
+
+    fh, fw = int(frame.shape[0]), int(frame.shape[1])
+    if fh <= 0 or fw <= 0:
+        return 0.0, 0.0
+
+    x1 = max(0, min(fw, int(box[0])))
+    y1 = max(0, min(fh, int(box[1])))
+    x2 = max(0, min(fw, int(box[2])))
+    y2 = max(0, min(fh, int(box[3])))
+    bw = x2 - x1
+    bh = y2 - y1
+    if bw <= 0 or bh <= 0:
+        return 0.0, 0.0
+
+    margin_frac = max(0.0, min(0.45, (1.0 - inner_keep_ratio) * 0.5))
+    inset_x = int(round(bw * margin_frac))
+    inset_y = int(round(bh * margin_frac))
+    ix1 = x1 + inset_x
+    iy1 = y1 + inset_y
+    ix2 = x2 - inset_x
+    iy2 = y2 - inset_y
+    if ix2 <= ix1 or iy2 <= iy1:
+        ix1, iy1, ix2, iy2 = x1, y1, x2, y2
+
+    crop = frame[iy1:iy2, ix1:ix2]
+    if crop.size == 0:
+        return 0.0, 0.0
+
+    if crop.ndim == 3 and crop.shape[2] >= 3:
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = crop
+
+    mean_luminance = float(np.mean(gray))
+    bright_ratio = float(np.mean(gray >= bright_threshold))
+    return mean_luminance, bright_ratio
+
+
+def _screen_aspect_score(box: Tuple[int, int, int, int]) -> float:
+    """Score how closely a bounding box matches a landscape/rectangular screen."""
+    bw = max(1, box[2] - box[0])
+    bh = max(1, box[3] - box[1])
+    aspect = bw / float(bh)
+    if 0.80 <= aspect <= 2.80:
+        return 1.0
+    if aspect < 0.80:
+        return max(0.25, aspect / 0.80)
+    return max(0.25, 2.80 / aspect)
+
+
+def select_primary_monitor(
+    monitors: Sequence[DetectedObject],
+    person_box: Optional[Tuple[int, int, int, int, float]] = None,
+    frame: Optional[np.ndarray] = None,
+) -> Optional[DetectedObject]:
+    """Select the primary lit monitor screen (tv or laptop), rejecting dark PC cases."""
+    del person_box  # screen selection relies on screen luminance/shape, not proximity
+    if not monitors:
+        return None
+
+    if frame is None or frame.ndim < 2 or frame.size == 0:
+        max_area = max(1, max(_box_area(m.box) for m in monitors))
+        return max(
+            monitors,
+            key=lambda m: (
+                0.45 * (_box_area(m.box) / float(max_area))
+                + 0.40 * float(np.clip(m.conf, 0.0, 1.0))
+                + 0.15 * _screen_aspect_score(m.box),
+                m.conf,
+            ),
+        )
+
+    evaluated: list[Tuple[DetectedObject, float, float, bool]] = []
+    for mon in monitors:
+        mean_lum, bright_ratio = measure_box_screen_brightness(frame, mon.box)
+        is_mostly_dark = (
+            mean_lum < MIN_SCREEN_MEAN_BRIGHTNESS
+            or bright_ratio < MIN_SCREEN_BRIGHT_RATIO
+        )
+        evaluated.append((mon, mean_lum, bright_ratio, is_mostly_dark))
+
+    lit_candidates = [item for item in evaluated if not item[3]]
+    pool = lit_candidates if lit_candidates else evaluated
+    max_area = max(1, max(_box_area(item[0].box) for item in pool))
+
+    def _screen_score(item: Tuple[DetectedObject, float, float, bool]) -> Tuple[float, float, float]:
+        mon, mean_lum, bright_ratio, _ = item
+        brightness_score = 0.55 * bright_ratio + 0.45 * (mean_lum / 255.0)
+        area_score = _box_area(mon.box) / float(max_area)
+        conf_score = float(np.clip(mon.conf, 0.0, 1.0))
+        aspect_score = _screen_aspect_score(mon.box)
+        score = (
+            0.45 * brightness_score
+            + 0.25 * area_score
+            + 0.20 * conf_score
+            + 0.10 * aspect_score
+        )
+        return (score, brightness_score, conf_score)
+
+    return max(pool, key=_screen_score)[0]
+
+
+def monitor_roi_to_detected_object(
+    monitor_roi: Optional[Sequence[float]],
+    frame_shape: Tuple[int, ...],
+) -> Optional[DetectedObject]:
+    """Convert normalized [x1, y1, x2, y2] monitor_roi to a pixel DetectedObject."""
+    parsed = parse_monitor_roi(monitor_roi)
+    if parsed is None or len(frame_shape) < 2:
+        return None
+    fh, fw = int(frame_shape[0]), int(frame_shape[1])
+    if fh <= 0 or fw <= 0:
+        return None
+
+    x1 = max(0, min(fw - 1, int(round(parsed[0] * fw))))
+    y1 = max(0, min(fh - 1, int(round(parsed[1] * fh))))
+    x2 = max(x1 + 1, min(fw, int(round(parsed[2] * fw))))
+    y2 = max(y1 + 1, min(fh, int(round(parsed[3] * fh))))
+    return DetectedObject(
+        class_id=TV_CLASS_ID,
+        label="locked",
+        box=(x1, y1, x2, y2),
+        conf=1.0,
+    )
+
+
+def prompt_select_monitor_roi(
+    window_name: str,
+    frame: np.ndarray,
+    config_path: Optional[Union[str, Path]] = None,
+) -> Optional[Tuple[float, float, float, float]]:
+    """Pause preview, let user select monitor rectangle via cv2.selectROI, and save."""
+    if frame is None or frame.ndim < 2:
+        return None
+    fh, fw = int(frame.shape[0]), int(frame.shape[1])
+    if fh <= 0 or fw <= 0:
+        return None
+
+    roi_canvas = frame.copy()
+    banner_h = min(28, fh)
+    cv2.rectangle(roi_canvas, (0, 0), (fw, banner_h), (24, 24, 24), -1)
+    cv2.putText(
+        roi_canvas,
+        "Drag box around monitor -> ENTER to lock | ESC/c to cancel",
+        (8, max(16, banner_h - 8)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.46,
+        (0, 215, 255),
+        1,
+    )
+    x, y, rw, rh = cv2.selectROI(
+        window_name, roi_canvas, showCrosshair=True, fromCenter=False
+    )
+    del roi_canvas
+
+    if rw <= 0 or rh <= 0:
+        print("[MonitorLock] Selection cancelled; keeping current monitor_roi.")
+        return None
+
+    raw_roi = (
+        float(np.clip(x / float(fw), 0.0, 1.0)),
+        float(np.clip(y / float(fh), 0.0, 1.0)),
+        float(np.clip((x + rw) / float(fw), 0.0, 1.0)),
+        float(np.clip((y + rh) / float(fh), 0.0, 1.0)),
+    )
+    parsed = parse_monitor_roi(raw_roi)
+    if parsed is None:
+        print("[MonitorLock] Selected region was too small; keeping current monitor_roi.")
+        return None
+
+    save_monitor_roi(parsed, config_path=config_path)
+    print(f"[MonitorLock] Locked monitor_roi={list(parsed)} in config.json.")
+    return parsed
+
+
+class MonitorTracker:
+    """Applies light box smoothing and anti-jump hysteresis to monitor detection."""
+
+    def __init__(
+        self,
+        alpha: float = MONITOR_SMOOTHING_ALPHA,
+        switch_confirmations: int = MONITOR_SWITCH_CONFIRMATIONS,
+        max_missing_updates: int = MONITOR_DROPOUT_HOLD_UPDATES,
+    ) -> None:
+        self.alpha = float(np.clip(alpha, 0.05, 1.0))
+        self.switch_confirmations = max(1, int(switch_confirmations))
+        self.max_missing_updates = max(0, int(max_missing_updates))
+        self._smoothed_box: Optional[Tuple[float, float, float, float]] = None
+        self._current_obj: Optional[DetectedObject] = None
+        self._missing_count = 0
+        self._pending_box: Optional[Tuple[int, int, int, int]] = None
+        self._pending_count = 0
+
+    def reset(self) -> None:
+        """Clear tracked state (e.g. when toggling Monitor Lock)."""
+        self._smoothed_box = None
+        self._current_obj = None
+        self._missing_count = 0
+        self._pending_box = None
+        self._pending_count = 0
+
+    def _set_active(self, candidate: DetectedObject) -> DetectedObject:
+        self._smoothed_box = tuple(float(v) for v in candidate.box)
+        self._current_obj = candidate
+        self._missing_count = 0
+        self._pending_box = None
+        self._pending_count = 0
+        return candidate
+
+    def update(
+        self,
+        monitors: Sequence[DetectedObject],
+        person_box: Optional[Tuple[int, int, int, int, float]] = None,
+        frame: Optional[np.ndarray] = None,
+        monitor_roi: Optional[Sequence[float]] = None,
+        frame_shape: Tuple[int, ...] = (),
+    ) -> Optional[DetectedObject]:
+        """Return locked ROI or smoothed, flicker-resistant primary monitor."""
+        effective_shape = frame_shape if frame_shape else (frame.shape if frame is not None else ())
+        locked = monitor_roi_to_detected_object(monitor_roi, effective_shape)
+        if locked is not None:
+            self.reset()
+            return locked
+
+        candidate = select_primary_monitor(monitors, person_box, frame=frame)
+        if candidate is None:
+            if (
+                self._current_obj is not None
+                and self._missing_count < self.max_missing_updates
+            ):
+                self._missing_count += 1
+                return self._current_obj
+            self.reset()
+            return None
+
+        self._missing_count = 0
+        if self._current_obj is None or self._smoothed_box is None:
+            return self._set_active(candidate)
+
+        if _boxes_are_same_region(candidate.box, self._current_obj.box, effective_shape):
+            self._pending_box = None
+            self._pending_count = 0
+            a = self.alpha
+            sx1, sy1, sx2, sy2 = self._smoothed_box
+            cx1, cy1, cx2, cy2 = candidate.box
+            new_smoothed = (
+                a * cx1 + (1.0 - a) * sx1,
+                a * cy1 + (1.0 - a) * sy1,
+                a * cx2 + (1.0 - a) * sx2,
+                a * cy2 + (1.0 - a) * sy2,
+            )
+            self._smoothed_box = new_smoothed
+            rounded_box = (
+                int(round(new_smoothed[0])),
+                int(round(new_smoothed[1])),
+                int(round(new_smoothed[2])),
+                int(round(new_smoothed[3])),
+            )
+            self._current_obj = DetectedObject(
+                class_id=candidate.class_id,
+                label=candidate.label,
+                box=rounded_box,
+                conf=candidate.conf,
+            )
+            return self._current_obj
+
+        # Candidate jumped to a distant box: confirm across consecutive updates first
+        if (
+            self._pending_box is not None
+            and _boxes_are_same_region(candidate.box, self._pending_box, effective_shape)
+        ):
+            self._pending_count += 1
+        else:
+            self._pending_box = candidate.box
+            self._pending_count = 1
+
+        if self._pending_count >= self.switch_confirmations:
+            return self._set_active(candidate)
+
+        return self._current_obj
+
+
+def compute_monitor_offset(
+    monitor_obj: Optional[DetectedObject],
+    keypoints: Optional[np.ndarray],
+    person_box: Optional[Tuple[int, int, int, int, float]],
+    frame_shape: Tuple[int, ...],
+) -> Tuple[bool, float, float]:
+    """Return (monitor_detected, monitor_dx, monitor_dy) in normalized frame coords."""
+    if monitor_obj is None or len(frame_shape) < 2:
+        return False, 0.0, 0.0
+
+    h, w = int(frame_shape[0]), int(frame_shape[1])
+    if h <= 0 or w <= 0:
+        return False, 0.0, 0.0
+
+    head_x, head_y = 0.5, 0.5
+    resolved = False
+    if keypoints is not None and len(keypoints) >= 5:
+        if float(keypoints[0, 2]) >= 0.35:
+            head_x, head_y = float(keypoints[0, 0]), float(keypoints[0, 1])
+            resolved = True
+        else:
+            ear_pts = [keypoints[i, :2] for i in (1, 2) if float(keypoints[i, 2]) >= 0.35]
+            if ear_pts:
+                mean_ear = np.mean(ear_pts, axis=0)
+                head_x, head_y = float(mean_ear[0]), float(mean_ear[1])
+                resolved = True
+            else:
+                sh_pts = [keypoints[i, :2] for i in (3, 4) if float(keypoints[i, 2]) >= 0.35]
+                if sh_pts:
+                    mean_sh = np.mean(sh_pts, axis=0)
+                    head_x, head_y = float(mean_sh[0]), float(mean_sh[1])
+                    resolved = True
+
+    if not resolved and person_box is not None:
+        px1, py1, px2, py2, _ = person_box
+        head_x = ((px1 + px2) * 0.5) / float(w)
+        head_y = (py1 + 0.25 * max(1, py2 - py1)) / float(h)
+
+    mx1, my1, mx2, my2 = monitor_obj.box
+    mx_norm = ((mx1 + mx2) * 0.5) / float(w)
+    my_norm = ((my1 + my2) * 0.5) / float(h)
+    return True, float(mx_norm - head_x), float(my_norm - head_y)
 
 
 def classify_near_objects(
     detections: SceneDetections,
     keypoints: Optional[np.ndarray] = None,
     frame_shape: Tuple[int, ...] = (),
-) -> Tuple[bool, bool, Tuple[DetectedObject, ...]]:
-    """Evaluate which detected YOLO objects (phone/book) are near the monitored person."""
-    del keypoints, frame_shape  # kept in signature for clean pipeline compatibility
+    frame: Optional[np.ndarray] = None,
+    monitor_roi: Optional[Sequence[float]] = None,
+) -> Tuple[bool, Optional[DetectedObject], Tuple[DetectedObject, ...]]:
+    """Evaluate near cell phone and select primary monitor (or locked monitor_roi)."""
+    del keypoints  # kept in signature for clean pipeline compatibility
+    effective_shape = frame_shape if frame_shape else (frame.shape if frame is not None else ())
+    primary_monitor = monitor_roi_to_detected_object(monitor_roi, effective_shape)
+    if primary_monitor is None:
+        primary_monitor = select_primary_monitor(
+            detections.monitors, detections.person_box, frame=frame
+        )
     if detections.person_box is None:
-        return False, False, ()
+        return False, primary_monitor, ()
 
     phone_near = False
-    book_near = False
     highlighted: list[DetectedObject] = []
 
     for obj in detections.objects:
@@ -338,13 +759,8 @@ def classify_near_objects(
         ):
             phone_near = True
             highlighted.append(obj)
-        elif obj.class_id == BOOK_CLASS_ID and is_book_near_person(
-            obj.box, detections.person_box
-        ):
-            book_near = True
-            highlighted.append(obj)
 
-    return phone_near, book_near, tuple(highlighted)
+    return phone_near, primary_monitor, tuple(highlighted)
 
 
 def draw_preview_overlay(
@@ -356,6 +772,8 @@ def draw_preview_overlay(
     ram_count: int,
     highlighted_objects: Sequence[DetectedObject] = (),
     latency_ms: float = 0.0,
+    monitor_box: Optional[DetectedObject] = None,
+    monitor_locked: bool = False,
 ) -> np.ndarray:
     """Render privacy-safe preview overlays without writing anything to disk.
 
@@ -364,6 +782,26 @@ def draw_preview_overlay(
     canvas = frame.copy()
     h, w = canvas.shape[:2]
     color = STATUS_BGR_COLORS[result.state]
+
+    if monitor_box is not None:
+        mx1, my1, mx2, my2 = monitor_box.box
+        is_locked = monitor_locked or monitor_box.label == "locked"
+        monitor_color = (255, 220, 40) if is_locked else (235, 195, 40)
+        mon_title = (
+            "Monitor (LOCKED)"
+            if is_locked
+            else f"Monitor ({monitor_box.label}) {monitor_box.conf:.2f}"
+        )
+        cv2.rectangle(canvas, (mx1, my1), (mx2, my2), monitor_color, 2)
+        cv2.putText(
+            canvas,
+            mon_title,
+            (mx1, max(92, my1 - 6)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            monitor_color,
+            2,
+        )
 
     if person_box is not None:
         x1, y1, x2, y2, conf = person_box
@@ -428,21 +866,22 @@ def draw_preview_overlay(
         color,
         2,
     )
+    lock_tag = "LOCKED" if monitor_locked else "AUTO"
     cv2.putText(
         canvas,
-        f"Hint: {hint_text}",
+        f"Hint: {hint_text} | Mon:{lock_tag}",
         (10, 44),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.46,
+        0.44,
         (235, 235, 235),
         1,
     )
     cv2.putText(
         canvas,
-        f"Latency: {latency_ms:.0f}ms | ID: {secret_id[:10]}.. | RAM: {ram_count} (0 saved) | 'q' quit",
+        f"Lat:{latency_ms:.0f}ms | ID:{secret_id[:8]}.. | RAM:{ram_count} | [m] Lock [r] Reset [q] Quit",
         (10, 64),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.44,
+        0.40,
         (195, 195, 195),
         1,
     )
@@ -576,9 +1015,11 @@ def run_detector(config_path: Optional[Path] = None) -> int:
     object_conf = max(
         MIN_OBJECT_CONFIDENCE, float(config.get("object_confidence", MIN_OBJECT_CONFIDENCE))
     )
+    monitor_roi = parse_monitor_roi(config.get("monitor_roi"))
 
     privacy = PrivacyManager(seat_id=seat_id, frame_purge_seconds=purge_seconds)
     classifier = ActivityClassifier.from_config(config)
+    monitor_tracker = MonitorTracker()
 
     print("[Detector] Loading YOLOv8n and MediaPipe Pose...")
     yolo_source = str(YOLO_MODEL_PATH) if YOLO_MODEL_PATH.exists() else "yolov8n.pt"
@@ -596,9 +1037,12 @@ def run_detector(config_path: Optional[Path] = None) -> int:
     last_state: Optional[ActivityState] = None
     last_reason: Optional[str] = None
     frame_idx = 0
-    last_detections = SceneDetections(person_box=None, objects=())
+    last_detections = SceneDetections(person_box=None, objects=(), monitors=())
+    tracked_monitor: Optional[DetectedObject] = None
 
-    print("[Detector] Running. Press 'q' in the preview window to quit.")
+    print(
+        "[Detector] Running. Keys: [m] Lock Monitor ROI, [r] Reset Auto, [q] Quit."
+    )
     try:
         while True:
             ok, raw_frame = camera.read()
@@ -619,13 +1063,25 @@ def run_detector(config_path: Optional[Path] = None) -> int:
             secret_id = privacy.get_secret_id()
 
             # Run YOLOv8n (imgsz=320) every 3rd frame and reuse latest boxes in between
-            if (frame_idx % YOLO_DETECT_INTERVAL) == 0:
+            ran_yolo = (frame_idx % YOLO_DETECT_INTERVAL) == 0
+            if ran_yolo:
                 last_detections = detect_scene_objects(
                     yolo_model,
                     proc_frame,
                     person_conf_threshold=person_conf,
                     object_conf_threshold=object_conf,
                     imgsz=YOLO_IMGSZ,
+                )
+                tracked_monitor = monitor_tracker.update(
+                    last_detections.monitors,
+                    last_detections.person_box,
+                    frame=proc_frame,
+                    monitor_roi=monitor_roi,
+                    frame_shape=proc_frame.shape,
+                )
+            elif monitor_roi is not None:
+                tracked_monitor = monitor_roi_to_detected_object(
+                    monitor_roi, proc_frame.shape
                 )
             frame_idx += 1
 
@@ -639,15 +1095,25 @@ def run_detector(config_path: Optional[Path] = None) -> int:
                 if landmarks is not None
                 else None
             )
-            phone_near, book_near, highlighted_objects = classify_near_objects(
-                detections, raw_keypoints, proc_frame.shape
+            phone_near, _, highlighted_objects = classify_near_objects(
+                detections,
+                raw_keypoints,
+                proc_frame.shape,
+                frame=proc_frame,
+                monitor_roi=monitor_roi,
+            )
+            monitor_obj = tracked_monitor
+            monitor_detected, monitor_dx, monitor_dy = compute_monitor_offset(
+                monitor_obj, raw_keypoints, person_box, proc_frame.shape
             )
 
             result = classifier.update(
                 person_detected=person_detected,
                 landmarks=landmarks,
                 phone_detected=phone_near,
-                book_detected=book_near,
+                monitor_detected=monitor_detected,
+                monitor_dx=monitor_dx,
+                monitor_dy=monitor_dy,
             )
 
             latency_ms = round((time.perf_counter() - infer_start) * 1000.0, 2)
@@ -693,10 +1159,29 @@ def run_detector(config_path: Optional[Path] = None) -> int:
                 ram_count=ram_count,
                 highlighted_objects=highlighted_objects,
                 latency_ms=latency_ms,
+                monitor_box=monitor_obj,
+                monitor_locked=monitor_roi is not None,
             )
-            cv2.imshow("BusinessSaver - Live Monitor", preview)
-            if (cv2.waitKey(1) & 0xFF) == ord("q"):
+            cv2.imshow(DETECTOR_WINDOW_NAME, preview)
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), ord("Q")):
                 break
+            elif key in (ord("m"), ord("M")):
+                new_roi = prompt_select_monitor_roi(
+                    DETECTOR_WINDOW_NAME, proc_frame, config_path=config_path
+                )
+                if new_roi is not None:
+                    monitor_roi = new_roi
+                    monitor_tracker.reset()
+                    tracked_monitor = monitor_roi_to_detected_object(
+                        monitor_roi, proc_frame.shape
+                    )
+            elif key in (ord("r"), ord("R")):
+                save_monitor_roi(None, config_path=config_path)
+                monitor_roi = None
+                monitor_tracker.reset()
+                tracked_monitor = None
+                print("[Detector] Reset monitor_roi to null (auto-detect mode).")
     except KeyboardInterrupt:
         print("\n[Detector] Stopped by user.")
     finally:

@@ -27,16 +27,18 @@ from camera.camera_source import (  # noqa: E402
 )
 from camera.detector import (  # noqa: E402
     AsyncStatusReporter,
-    BOOK_CLASS_ID,
     CELL_PHONE_CLASS_ID,
     DetectedObject,
+    LAPTOP_CLASS_ID,
     MAX_INFERENCE_WIDTH,
     MIN_OBJECT_CONFIDENCE,
     SceneDetections,
+    TV_CLASS_ID,
     YOLO_IMGSZ,
     YOLO_MODEL_PATH,
     build_status_payload,
     classify_near_objects,
+    compute_monitor_offset,
     detect_scene_objects,
     draw_preview_overlay,
     resize_frame_max_width,
@@ -152,20 +154,21 @@ def run_all_tests() -> None:
         vid_src.release()
     print("[PASS] 640px aspect-preserving resize & live/video CameraSource verified.")
 
-    # 3. YOLOv8n built-in COCO class verification (person=0, cell phone=67, book=73) & imgsz=320
+    # 3. YOLOv8n built-in COCO class verification (person=0, tv=62, laptop=63, cell phone=67) & imgsz=320
     yolo_source = str(YOLO_MODEL_PATH) if YOLO_MODEL_PATH.exists() else "yolov8n.pt"
     yolo_model = YOLO(yolo_source)
     assert yolo_model.names[0] == "person"
+    assert yolo_model.names[TV_CLASS_ID] == "tv"
+    assert yolo_model.names[LAPTOP_CLASS_ID] == "laptop"
     assert yolo_model.names[CELL_PHONE_CLASS_ID] == "cell phone"
-    assert yolo_model.names[BOOK_CLASS_ID] == "book"
     assert MIN_OBJECT_CONFIDENCE == 0.35
     assert YOLO_IMGSZ == 320
 
     blank = np.zeros((240, 320, 3), dtype=np.uint8)
     empty_det = detect_scene_objects(yolo_model, blank, imgsz=YOLO_IMGSZ)
-    assert empty_det.person_box is None and empty_det.objects == ()
+    assert empty_det.person_box is None and empty_det.objects == () and empty_det.monitors == ()
 
-    # Confidence < 0.35 for phone/book must be filtered out even if lower threshold is passed
+    # Confidence < 0.35 for phone/monitor must be filtered out even if lower threshold is passed
     class _FakeBoxes:
         def __init__(self, items):
             self.cls = np.array([it[0] for it in items], dtype=np.float32)
@@ -181,44 +184,49 @@ def run_all_tests() -> None:
             items = [
                 (0, 0.85, [90, 40, 230, 230]),
                 (CELL_PHONE_CLASS_ID, 0.32, [130, 140, 160, 185]),
-                (BOOK_CLASS_ID, 0.42, [140, 150, 200, 210]),
+                (LAPTOP_CLASS_ID, 0.62, [210, 120, 305, 220]),
+                (73, 0.90, [140, 150, 200, 210]),  # book (73) must be ignored
             ]
             return [SimpleNamespace(boxes=_FakeBoxes(items))]
 
     det_filtered = detect_scene_objects(_FakeYolo(), blank, object_conf_threshold=0.20)
     assert det_filtered.person_box is not None
-    assert len(det_filtered.objects) == 1 and det_filtered.objects[0].class_id == BOOK_CLASS_ID
-    print("[PASS] YOLOv8n COCO person (0), cell phone (67), book (73) & imgsz=320 verified.")
+    assert det_filtered.objects == ()
+    assert len(det_filtered.monitors) == 1 and det_filtered.monitors[0].class_id == LAPTOP_CLASS_ID
+    print("[PASS] YOLOv8n COCO person (0), tv (62), laptop (63), cell phone (67) & imgsz=320 verified.")
 
-    # 4. Proximity checks (cell phone & book near person vs far background)
+    # 4. Proximity checks (cell phone near person vs far background) & monitor selection
     kps = make_upright_keypoints()
     person_box = (90, 40, 230, 230, 0.92)  # on 320x240 frame
     phone_near_obj = DetectedObject(CELL_PHONE_CLASS_ID, "cell phone", (130, 140, 160, 185), 0.75)
     phone_far_obj = DetectedObject(CELL_PHONE_CLASS_ID, "cell phone", (0, 0, 25, 35), 0.75)
-    book_near_obj = DetectedObject(BOOK_CLASS_ID, "book", (150, 155, 215, 220), 0.70)
-    book_far_obj = DetectedObject(BOOK_CLASS_ID, "book", (285, 195, 318, 238), 0.70)
+    laptop_obj = DetectedObject(LAPTOP_CLASS_ID, "laptop", (210, 120, 305, 220), 0.78)
+    tv_obj = DetectedObject(TV_CLASS_ID, "tv", (20, 10, 100, 80), 0.65)
 
-    p_near, b_near, hi = classify_near_objects(
-        SceneDetections(person_box, (phone_near_obj, book_near_obj)),
+    p_near, mon_sel, hi = classify_near_objects(
+        SceneDetections(person_box, (phone_near_obj,), (laptop_obj, tv_obj)),
         kps,
         (240, 320, 3),
     )
-    assert p_near is True and b_near is True and len(hi) == 2
+    assert p_near is True and len(hi) == 1
+    assert mon_sel is not None and mon_sel.class_id == LAPTOP_CLASS_ID
+    mon_det, mon_dx, mon_dy = compute_monitor_offset(mon_sel, kps, person_box, (240, 320, 3))
+    assert mon_det is True and mon_dx > 0.25
 
-    p_far, b_far, hi_far = classify_near_objects(
-        SceneDetections(person_box, (phone_far_obj, book_far_obj)),
+    p_far, mon_none, hi_far = classify_near_objects(
+        SceneDetections(person_box, (phone_far_obj,), ()),
         kps,
         (240, 320, 3),
     )
-    assert p_far is False and b_far is False and len(hi_far) == 0
+    assert p_far is False and mon_none is None and len(hi_far) == 0
 
-    p_none, b_none, _ = classify_near_objects(
-        SceneDetections(None, (phone_near_obj, book_near_obj)),
+    p_none, _, _ = classify_near_objects(
+        SceneDetections(None, (phone_near_obj,), (laptop_obj,)),
         None,
         (240, 320, 3),
     )
-    assert p_none is False and b_none is False
-    print("[PASS] Phone and book proximity filters verified.")
+    assert p_none is False
+    print("[PASS] Phone proximity filter & monitor offset calculation verified.")
 
     # 5. Upright & facing monitor stays GREEN continuously even when hands stay completely still
     rng = np.random.default_rng(42)
@@ -238,7 +246,7 @@ def run_all_tests() -> None:
         assert r_prod.state == ActivityState.GREEN and r_prod.reason == "Seated-Active"
     print("[PASS] Upright facing-monitor stays GREEN continuously (even while still) verified.")
 
-    # 6. Phone ("Using Mobile Phone") & Book ("Reading Book"): 3s YELLOW / 10s RED (demo), 15s / 480s (prod)
+    # 6. Phone ("Using Mobile Phone"): 3s YELLOW / 10s RED (demo), 15s / 480s (prod)
     clf_obj = ActivityClassifier(demo_mode=True)
     assert clf_obj.update(True, kps, timestamp=0.0, phone_detected=True).state == ActivityState.GREEN
     assert clf_obj.update(True, kps, timestamp=2.5, phone_detected=True).state == ActivityState.GREEN
@@ -247,22 +255,54 @@ def run_all_tests() -> None:
     res_phone_r = clf_obj.update(True, kps, timestamp=10.1, phone_detected=True)
     assert res_phone_r.state == ActivityState.RED and res_phone_r.reason == "Using Mobile Phone"
 
-    # Put phone away (> 0.35s grace) -> returns to GREEN, then test Reading Book
+    # Put phone away (> 0.35s grace) -> returns to GREEN
     assert clf_obj.update(True, kps, timestamp=11.0).state == ActivityState.GREEN
-    assert clf_obj.update(True, kps, timestamp=12.0, book_detected=True).state == ActivityState.GREEN
-    res_book_y = clf_obj.update(True, kps, timestamp=15.1, book_detected=True)
-    assert res_book_y.state == ActivityState.YELLOW and res_book_y.reason == "Reading Book"
-    res_book_r = clf_obj.update(True, kps, timestamp=22.2, book_detected=True)
-    assert res_book_r.state == ActivityState.RED and res_book_r.reason == "Reading Book"
 
     clf_obj_prod = ActivityClassifier(demo_mode=False)
-    clf_obj_prod.update(True, kps, timestamp=0.0, book_detected=True)
-    assert clf_obj_prod.update(True, kps, timestamp=10.0, book_detected=True).state == ActivityState.GREEN
-    res_book_prod_y = clf_obj_prod.update(True, kps, timestamp=15.1, book_detected=True)
-    assert res_book_prod_y.state == ActivityState.YELLOW and res_book_prod_y.reason == "Reading Book"
-    res_book_prod_r = clf_obj_prod.update(True, kps, timestamp=480.5, book_detected=True)
-    assert res_book_prod_r.state == ActivityState.RED and res_book_prod_r.reason == "Reading Book"
-    print("[PASS] Using Mobile Phone & Reading Book timers (3s/10s demo, 15s/480s prod) verified.")
+    clf_obj_prod.update(True, kps, timestamp=0.0, phone_detected=True)
+    assert clf_obj_prod.update(True, kps, timestamp=10.0, phone_detected=True).state == ActivityState.GREEN
+    res_phone_prod_y = clf_obj_prod.update(True, kps, timestamp=15.1, phone_detected=True)
+    assert res_phone_prod_y.state == ActivityState.YELLOW and res_phone_prod_y.reason == "Using Mobile Phone"
+    res_phone_prod_r = clf_obj_prod.update(True, kps, timestamp=480.5, phone_detected=True)
+    assert res_phone_prod_r.state == ActivityState.RED and res_phone_prod_r.reason == "Using Mobile Phone"
+    print("[PASS] Using Mobile Phone timers (3s/10s demo, 15s/480s prod) verified.")
+
+    # 6b. Monitor-facing logic: facing lateral monitor -> GREEN; turned away/backward -> Looking Away
+    clf_mon = ActivityClassifier(demo_mode=True)
+    facing_right_mon = make_upright_keypoints()
+    facing_right_mon[0, 0] = 0.36  # nose looking right toward monitor at dx=+0.40
+    facing_right_mon[1, 0] = 0.28  # L_ear visible
+    facing_right_mon[2, 2] = 0.10  # R_ear occluded in side-profile facing right monitor
+    facing_right_mon[3, 0] = 0.26
+    facing_right_mon[4, 0] = 0.34
+    for t in (0.0, 2.0, 5.0):
+        r_mon = clf_mon.update(
+            True, facing_right_mon, timestamp=t, monitor_detected=True, monitor_dx=0.40, monitor_dy=0.0
+        )
+        assert r_mon.state == ActivityState.GREEN and r_mon.reason == "Seated-Active"
+
+    # Turn head LEFT (away from right-hand monitor) -> flush 5-frame smoother, then YELLOW
+    away_left_mon = make_upright_keypoints()
+    away_left_mon[0, 0] = 0.24  # nose left of ear (0.28) while monitor is right (+0.40)
+    away_left_mon[1, 0] = 0.28
+    away_left_mon[2, 0] = 0.32
+    for step in range(5):
+        clf_mon.update(
+            True, away_left_mon, timestamp=6.0 + 0.1 * step, monitor_detected=True, monitor_dx=0.40
+        )
+    res_mon_away = clf_mon.update(
+        True, away_left_mon, timestamp=9.6, monitor_detected=True, monitor_dx=0.40
+    )
+    assert res_mon_away.state == ActivityState.YELLOW and res_mon_away.reason == "Looking Away / Turned"
+
+    # Turn backward (nose occluded while ears visible) -> Looking Away / Turned
+    clf_back = ActivityClassifier(demo_mode=True)
+    back_kps = make_upright_keypoints()
+    back_kps[0, 2] = 0.05  # nose occluded
+    clf_back.update(True, back_kps, timestamp=0.0, monitor_detected=True, monitor_dx=0.35)
+    res_back = clf_back.update(True, back_kps, timestamp=3.2, monitor_detected=True, monitor_dx=0.35)
+    assert res_back.state == ActivityState.YELLOW and res_back.reason == "Looking Away / Turned"
+    print("[PASS] Monitor-facing GREEN & away/backward Looking Away logic verified.")
 
     # 7. Leaning / Head Down checks (low desk angle shrunk vertical gap, downward pitch, missing face)
     # 7a. Shrunk vertical gap (shoulder_mid_y - nose_y < 0.35 * shoulder_width; sw=0.24 -> gap < 0.084)

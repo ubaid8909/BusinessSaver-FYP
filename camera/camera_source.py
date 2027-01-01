@@ -36,6 +36,62 @@ def load_config(config_path: Optional[Union[str, Path]] = None) -> dict[str, Any
     return data
 
 
+def _resolve_config_path(
+    config_path: Optional[Union[str, Path]] = None,
+) -> Path:
+    """Resolve config.json path using portable relative pathlib paths."""
+    path = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    return path
+
+
+def parse_monitor_roi(
+    raw_roi: Any,
+) -> Optional[Tuple[float, float, float, float]]:
+    """Validate and normalize a [x1, y1, x2, y2] monitor ROI in 0.0-1.0 range."""
+    if raw_roi is None:
+        return None
+    if not isinstance(raw_roi, (list, tuple)) or len(raw_roi) != 4:
+        return None
+    try:
+        x1, y1, x2, y2 = (float(v) for v in raw_roi)
+    except (TypeError, ValueError):
+        return None
+
+    x1 = max(0.0, min(1.0, x1))
+    y1 = max(0.0, min(1.0, y1))
+    x2 = max(0.0, min(1.0, x2))
+    y2 = max(0.0, min(1.0, y2))
+
+    if (x2 - x1) < 0.01 or (y2 - y1) < 0.01:
+        return None
+
+    return (
+        round(x1, 4),
+        round(y1, 4),
+        round(x2, 4),
+        round(y2, 4),
+    )
+
+
+def save_monitor_roi(
+    monitor_roi: Optional[Tuple[float, float, float, float]],
+    config_path: Optional[Union[str, Path]] = None,
+) -> Optional[Tuple[float, float, float, float]]:
+    """Persist normalized monitor_roi (or null) cleanly into config.json."""
+    path = _resolve_config_path(config_path)
+    config = load_config(path)
+    parsed = parse_monitor_roi(monitor_roi) if monitor_roi is not None else None
+    config["monitor_roi"] = list(parsed) if parsed is not None else None
+
+    with path.open("w", encoding="utf-8") as f:
+        json.dump(config, f, indent=2)
+        f.write("\n")
+
+    return parsed
+
+
 def resolve_camera_source(raw_source: Any) -> Tuple[Union[int, str], bool]:
     """Normalize config camera_source into an OpenCV source and file-loop flag.
 
