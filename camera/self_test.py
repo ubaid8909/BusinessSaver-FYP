@@ -31,7 +31,10 @@ from camera.detector import (  # noqa: E402
     DetectedObject,
     LAPTOP_CLASS_ID,
     MAX_INFERENCE_WIDTH,
+    MIN_MONITOR_CONFIDENCE,
     MIN_OBJECT_CONFIDENCE,
+    MIN_PHONE_CONFIDENCE,
+    SCENE_PERSON_CONFIDENCE,
     SceneDetections,
     TV_CLASS_ID,
     YOLO_IMGSZ,
@@ -154,21 +157,24 @@ def run_all_tests() -> None:
         vid_src.release()
     print("[PASS] 640px aspect-preserving resize & live/video CameraSource verified.")
 
-    # 3. YOLOv8n built-in COCO class verification (person=0, tv=62, laptop=63, cell phone=67) & imgsz=320
+    # 3. YOLOv8n built-in COCO class verification (person=0, tv=62, laptop=63, cell phone=67) & imgsz=640
     yolo_source = str(YOLO_MODEL_PATH) if YOLO_MODEL_PATH.exists() else "yolov8n.pt"
     yolo_model = YOLO(yolo_source)
     assert yolo_model.names[0] == "person"
     assert yolo_model.names[TV_CLASS_ID] == "tv"
     assert yolo_model.names[LAPTOP_CLASS_ID] == "laptop"
     assert yolo_model.names[CELL_PHONE_CLASS_ID] == "cell phone"
-    assert MIN_OBJECT_CONFIDENCE == 0.35
-    assert YOLO_IMGSZ == 320
+    assert SCENE_PERSON_CONFIDENCE == 0.40
+    assert MIN_MONITOR_CONFIDENCE == 0.30
+    assert MIN_OBJECT_CONFIDENCE == 0.30
+    assert MIN_PHONE_CONFIDENCE == 0.22
+    assert YOLO_IMGSZ == 640
 
     blank = np.zeros((240, 320, 3), dtype=np.uint8)
     empty_det = detect_scene_objects(yolo_model, blank, imgsz=YOLO_IMGSZ)
     assert empty_det.person_box is None and empty_det.objects == () and empty_det.monitors == ()
 
-    # Confidence < 0.35 for phone/monitor must be filtered out even if lower threshold is passed
+    # Dedicated floors: person >= 0.40, tv/laptop >= 0.30, cell phone >= 0.22
     class _FakeBoxes:
         def __init__(self, items):
             self.cls = np.array([it[0] for it in items], dtype=np.float32)
@@ -179,21 +185,24 @@ def run_all_tests() -> None:
             return len(self.cls)
 
     class _FakeYolo:
-        def predict(self, frame, classes=None, conf=0.35, imgsz=320, verbose=False):
-            assert imgsz == 320
+        def predict(self, frame, classes=None, conf=0.22, imgsz=640, verbose=False):
+            assert imgsz == 640
             items = [
                 (0, 0.85, [90, 40, 230, 230]),
-                (CELL_PHONE_CLASS_ID, 0.32, [130, 140, 160, 185]),
+                (CELL_PHONE_CLASS_ID, 0.18, [130, 140, 160, 185]),  # < 0.22 filtered
+                (TV_CLASS_ID, 0.26, [20, 10, 100, 80]),             # < 0.30 filtered
                 (LAPTOP_CLASS_ID, 0.62, [210, 120, 305, 220]),
                 (73, 0.90, [140, 150, 200, 210]),  # book (73) must be ignored
             ]
             return [SimpleNamespace(boxes=_FakeBoxes(items))]
 
-    det_filtered = detect_scene_objects(_FakeYolo(), blank, object_conf_threshold=0.20)
+    det_filtered = detect_scene_objects(
+        _FakeYolo(), blank, object_conf_threshold=0.20, phone_conf_threshold=0.15
+    )
     assert det_filtered.person_box is not None
     assert det_filtered.objects == ()
     assert len(det_filtered.monitors) == 1 and det_filtered.monitors[0].class_id == LAPTOP_CLASS_ID
-    print("[PASS] YOLOv8n COCO person (0), tv (62), laptop (63), cell phone (67) & imgsz=320 verified.")
+    print("[PASS] YOLOv8n COCO person (0), tv (62), laptop (63), cell phone (67) & imgsz=640 verified.")
 
     # 4. Proximity checks (cell phone near person vs far background) & monitor selection
     kps = make_upright_keypoints()
@@ -304,23 +313,28 @@ def run_all_tests() -> None:
     assert res_back.state == ActivityState.YELLOW and res_back.reason == "Looking Away / Turned"
     print("[PASS] Monitor-facing GREEN & away/backward Looking Away logic verified.")
 
-    # 7. Leaning / Head Down checks (low desk angle shrunk vertical gap, downward pitch, missing face)
-    # 7a. Shrunk vertical gap (shoulder_mid_y - nose_y < 0.35 * shoulder_width; sw=0.24 -> gap < 0.084)
+    # 7. Leaning / Head Down checks (nose dropped close to shoulder line, downward pitch, missing face)
+    # 7a. Shrunk vertical gap (nose dropped very close to shoulder midpoint line)
     clf_head = ActivityClassifier(demo_mode=True)
+    slight_lean = make_upright_keypoints()
+    slight_lean[0, 1] = 0.39  # leaning slightly forward toward monitor -> stays GREEN
+    assert clf_head.update(True, slight_lean, timestamp=0.0).state == ActivityState.GREEN
+    clf_head.reset()
+
     low_angle_head_down = make_upright_keypoints()
-    low_angle_head_down[0, 1] = 0.42  # gap = 0.48 - 0.42 = 0.06 < 0.35 * 0.24 = 0.084
+    low_angle_head_down[0, 1] = 0.45  # gap = 0.48 - 0.45 = 0.03 < 0.18 * 0.24 = 0.0432
     assert clf_head.update(True, low_angle_head_down, timestamp=0.0).state == ActivityState.GREEN
     res_hd_y = clf_head.update(True, low_angle_head_down, timestamp=3.1)
     assert res_hd_y.state == ActivityState.YELLOW and res_hd_y.reason == "Leaning / Head Down"
     res_hd_r = clf_head.update(True, low_angle_head_down, timestamp=10.2)
     assert res_hd_r.state == ActivityState.RED and res_hd_r.reason == "Leaning / Head Down"
 
-    # 7b. Downward head pitch (nose drops well below ears)
+    # 7b. Downward head pitch with nose dropped near shoulder line
     clf_pitch = ActivityClassifier(demo_mode=True)
     pitch_kps = make_upright_keypoints()
-    pitch_kps[0, 1] = 0.37  # nose
-    pitch_kps[1, 1] = 0.29  # L_ear
-    pitch_kps[2, 1] = 0.29  # R_ear (0.37 - 0.29 = 0.08 > 0.24 * 0.24 = 0.0576)
+    pitch_kps[0, 1] = 0.46  # nose dropped close to shoulder midpoint (0.48)
+    pitch_kps[1, 1] = 0.38  # L_ear
+    pitch_kps[2, 1] = 0.38  # R_ear
     clf_pitch.update(True, pitch_kps, timestamp=0.0)
     res_pitch = clf_pitch.update(True, pitch_kps, timestamp=3.2)
     assert res_pitch.state == ActivityState.YELLOW and res_pitch.reason == "Leaning / Head Down"
@@ -358,9 +372,9 @@ def run_all_tests() -> None:
     far_back_kps = make_upright_keypoints()
     far_back_kps[3, 0] = 0.44
     far_back_kps[4, 0] = 0.56  # sw=0.12 < 0.62 * 0.24 (0.1488)
-    for step in range(6):  # flush 5-frame smoother quickly
+    for step in range(8):  # flush 5-frame keypoint & 7-frame posture smoothers
         clf_lean_back.update(True, far_back_kps, timestamp=0.1 * (step + 1))
-    res_fb = clf_lean_back.update(True, far_back_kps, timestamp=3.6)
+    res_fb = clf_lean_back.update(True, far_back_kps, timestamp=4.0)
     assert res_fb.state == ActivityState.YELLOW and res_fb.reason == "Looking Away / Turned"
     print("[PASS] Looking Away / Turned (head turn, side profile, leaning back) verified.")
 
