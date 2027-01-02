@@ -3,7 +3,7 @@
 Combines:
 - CameraSource (background latest-frame grabber for live streams; frame-by-frame for .mp4)
 - Frame resizing to max 640px width before AI inference
-- YOLOv8n (yolov8n.pt, imgsz=320, every 3rd frame) for person (0), tv (62),
+- YOLOv8n (yolov8n.pt, imgsz=640, every 3rd frame) for person (0), tv (62),
   laptop (63), and cell phone (67)
 - MediaPipe Pose (13 upper-body keypoints via installed MediaPipe API)
 - PrivacyManager (daily-rotating SHA-256 ID, RAM-only buffer purged <= 5s)
@@ -40,6 +40,10 @@ from camera.activity_classifier import (
     UPPER_BODY_KEYPOINT_INDICES,
     extract_pose_keypoints,
 )
+from camera.lstm_model import (
+    DEFAULT_LSTM_CONFIDENCE_THRESHOLD,
+    LSTMPosturePredictor,
+)
 from camera.camera_source import (
     CameraSource,
     PROJECT_ROOT,
@@ -58,7 +62,7 @@ POSE_MODEL_URL = (
 
 # Performance & inference tuning constants
 MAX_INFERENCE_WIDTH = 640
-YOLO_IMGSZ = 320
+YOLO_IMGSZ = 640
 YOLO_DETECT_INTERVAL = 3
 STATUS_POST_INTERVAL_SECONDS = 0.5
 DETECTOR_WINDOW_NAME = "BusinessSaver - Live Monitor"
@@ -74,7 +78,12 @@ MONITOR_DROPOUT_HOLD_UPDATES = 2
 
 # Enforced YOLOv8n minimum confidence thresholds
 MIN_PERSON_CONFIDENCE = 0.50
-MIN_OBJECT_CONFIDENCE = 0.35
+SCENE_PERSON_CONFIDENCE = 0.40
+MIN_MONITOR_CONFIDENCE = 0.30
+MIN_OBJECT_CONFIDENCE = MIN_MONITOR_CONFIDENCE
+MIN_PHONE_CONFIDENCE = 0.22
+PERSON_CROP_PHONE_CONFIDENCE = 0.15
+PHONE_HOLD_SECONDS = 3.0
 
 # Built-in YOLOv8n COCO class IDs
 PERSON_CLASS_ID = 0
@@ -225,10 +234,11 @@ def _run_yolo_predict(
     frame: np.ndarray,
     min_conf: float,
     imgsz: int = YOLO_IMGSZ,
+    classes: Sequence[int] = DETECTED_COCO_CLASSES,
 ) -> Any:
-    """Invoke yolo_model.predict passing imgsz=320 when supported by the model."""
+    """Invoke yolo_model.predict passing imgsz=640 when supported by the model."""
     kwargs: dict[str, Any] = {
-        "classes": DETECTED_COCO_CLASSES,
+        "classes": list(classes),
         "conf": min_conf,
         "verbose": False,
     }
@@ -245,17 +255,106 @@ def _run_yolo_predict(
     return yolo_model.predict(frame, **kwargs)
 
 
+def detect_phone_in_person_crop(
+    yolo_model: Any,
+    frame: np.ndarray,
+    person_box: Optional[Tuple[int, int, int, int, float]],
+    conf_threshold: float = PERSON_CROP_PHONE_CONFIDENCE,
+    imgsz: int = YOLO_IMGSZ,
+) -> Tuple[DetectedObject, ...]:
+    """Run a RAM-only YOLOv8n class-67 pass on a padded person/desk/lap crop."""
+    if person_box is None or frame is None or frame.ndim < 2 or frame.size == 0:
+        return ()
+
+    fh, fw = int(frame.shape[0]), int(frame.shape[1])
+    if fh < 16 or fw < 16:
+        return ()
+
+    px1, py1, px2, py2, _ = person_box
+    px1_c = max(0, min(fw - 1, int(px1)))
+    py1_c = max(0, min(fh - 1, int(py1)))
+    px2_c = max(px1_c + 1, min(fw, int(px2)))
+    py2_c = max(py1_c + 1, min(fh, int(py2)))
+    pw = max(1, px2_c - px1_c)
+    ph = max(1, py2_c - py1_c)
+
+    # Pad slightly horizontally and downward toward desk/lap while staying in RAM
+    pad_x = int(round(0.25 * pw))
+    pad_y_top = int(round(0.10 * ph))
+    pad_y_bottom = int(round(0.45 * ph))
+
+    cx1 = max(0, px1_c - pad_x)
+    cy1 = max(0, py1_c - pad_y_top)
+    cx2 = min(fw, px2_c + pad_x)
+    cy2 = min(fh, py2_c + pad_y_bottom)
+    if (cx2 - cx1) < 16 or (cy2 - cy1) < 16:
+        return ()
+
+    effective_conf = max(PERSON_CROP_PHONE_CONFIDENCE, float(conf_threshold))
+    crop = frame[cy1:cy2, cx1:cx2]
+    results = _run_yolo_predict(
+        yolo_model,
+        crop,
+        min_conf=effective_conf,
+        imgsz=imgsz,
+        classes=[CELL_PHONE_CLASS_ID],
+    )
+    del crop
+    if not results:
+        return ()
+
+    boxes = results[0].boxes
+    if boxes is None or len(boxes) == 0:
+        return ()
+
+    crop_phones: list[DetectedObject] = []
+    for raw_cls, raw_conf, raw_xyxy in zip(
+        boxes.cls.tolist(), boxes.conf.tolist(), boxes.xyxy.tolist()
+    ):
+        cls_id = int(raw_cls)
+        conf = float(raw_conf)
+        if cls_id != CELL_PHONE_CLASS_ID or conf < effective_conf:
+            continue
+        bx1, by1, bx2, by2 = [int(round(float(v))) for v in raw_xyxy]
+        fx1 = max(cx1, min(cx2, bx1 + cx1))
+        fy1 = max(cy1, min(cy2, by1 + cy1))
+        fx2 = max(fx1, min(cx2, bx2 + cx1))
+        fy2 = max(fy1, min(cy2, by2 + cy1))
+        if fx2 > fx1 and fy2 > fy1:
+            crop_phones.append(
+                DetectedObject(
+                    class_id=CELL_PHONE_CLASS_ID,
+                    label=DISTRACTED_OBJECT_CLASS_LABELS[CELL_PHONE_CLASS_ID],
+                    box=(fx1, fy1, fx2, fy2),
+                    conf=conf,
+                )
+            )
+
+    return tuple(crop_phones)
+
+
 def detect_scene_objects(
     yolo_model: YOLO,
     frame: np.ndarray,
-    person_conf_threshold: float = MIN_PERSON_CONFIDENCE,
-    object_conf_threshold: float = MIN_OBJECT_CONFIDENCE,
+    person_conf_threshold: float = SCENE_PERSON_CONFIDENCE,
+    object_conf_threshold: float = MIN_MONITOR_CONFIDENCE,
     imgsz: int = YOLO_IMGSZ,
+    phone_conf_threshold: Optional[float] = None,
+    enable_person_crop: bool = False,
 ) -> SceneDetections:
     """Detect the primary person, monitors (tv=62, laptop=63), and cell phone (67)."""
-    effective_person_conf = max(MIN_PERSON_CONFIDENCE, float(person_conf_threshold))
-    effective_object_conf = max(MIN_OBJECT_CONFIDENCE, float(object_conf_threshold))
-    min_conf = min(effective_person_conf, effective_object_conf)
+    effective_person_conf = max(SCENE_PERSON_CONFIDENCE, float(person_conf_threshold))
+    effective_monitor_conf = max(MIN_MONITOR_CONFIDENCE, float(object_conf_threshold))
+    if phone_conf_threshold is not None:
+        effective_phone_conf = max(MIN_PHONE_CONFIDENCE, float(phone_conf_threshold))
+    elif float(object_conf_threshold) >= 1.0:
+        effective_phone_conf = float(object_conf_threshold)
+    else:
+        effective_phone_conf = MIN_PHONE_CONFIDENCE
+
+    min_conf = min(
+        effective_person_conf, effective_monitor_conf, effective_phone_conf
+    )
     results = _run_yolo_predict(yolo_model, frame, min_conf=min_conf, imgsz=imgsz)
     if not results:
         return SceneDetections(person_box=None, objects=(), monitors=())
@@ -282,7 +381,7 @@ def detect_scene_objects(
             if conf >= effective_person_conf and conf > best_person_conf:
                 best_person_conf = conf
                 best_person = (x1, y1, x2, y2, conf)
-        elif cls_id in DISTRACTED_OBJECT_CLASS_LABELS and conf >= effective_object_conf:
+        elif cls_id in DISTRACTED_OBJECT_CLASS_LABELS and conf >= effective_phone_conf:
             detected_objects.append(
                 DetectedObject(
                     class_id=cls_id,
@@ -291,7 +390,7 @@ def detect_scene_objects(
                     conf=conf,
                 )
             )
-        elif cls_id in MONITOR_CLASS_LABELS and conf >= effective_object_conf:
+        elif cls_id in MONITOR_CLASS_LABELS and conf >= effective_monitor_conf:
             detected_monitors.append(
                 DetectedObject(
                     class_id=cls_id,
@@ -300,6 +399,22 @@ def detect_scene_objects(
                     conf=conf,
                 )
             )
+
+    if (
+        enable_person_crop
+        and best_person is not None
+        and not any(obj.class_id == CELL_PHONE_CLASS_ID for obj in detected_objects)
+        and effective_phone_conf < 1.0
+    ):
+        detected_objects.extend(
+            detect_phone_in_person_crop(
+                yolo_model,
+                frame,
+                best_person,
+                conf_threshold=PERSON_CROP_PHONE_CONFIDENCE,
+                imgsz=imgsz,
+            )
+        )
 
     return SceneDetections(
         person_box=best_person,
@@ -320,6 +435,7 @@ def detect_person_yolo(
         frame,
         person_conf_threshold=effective_conf,
         object_conf_threshold=1.0,
+        phone_conf_threshold=1.0,
     ).person_box
 
 
@@ -346,13 +462,56 @@ def is_object_near_person(
     px1, py1, px2, py2, _ = person_box
     pw = max(1, px2 - px1)
     ph = max(1, py2 - py1)
-    pad_x = int(0.25 * pw)
-    pad_y = int(0.20 * ph)
-    expanded_person = (px1 - pad_x, py1 - pad_y, px2 + pad_x, py2 + pad_y)
+    pad_x = int(0.35 * pw)
+    pad_y_top = int(0.20 * ph)
+    pad_y_bottom = int(0.45 * ph)
+    expanded_person = (
+        px1 - pad_x,
+        py1 - pad_y_top,
+        px2 + pad_x,
+        py2 + pad_y_bottom,
+    )
     return _boxes_overlap(object_box, expanded_person)
 
 
 is_phone_near_person = is_object_near_person
+
+
+class PhoneHoldTracker:
+    """Hold recent phone-near state briefly to bridge hand-movement flicker."""
+
+    def __init__(self, hold_seconds: float = PHONE_HOLD_SECONDS) -> None:
+        self.hold_seconds = max(0.0, float(hold_seconds))
+        self._last_seen_at: Optional[float] = None
+
+    def reset(self) -> None:
+        """Clear phone hold timer."""
+        self._last_seen_at = None
+
+    def update(
+        self,
+        phone_near: bool,
+        person_detected: bool,
+        now: Optional[float] = None,
+    ) -> bool:
+        """Return True while a phone is seen or within hold_seconds after last sight."""
+        if not person_detected:
+            self.reset()
+            return False
+
+        ts = time.monotonic() if now is None else float(now)
+        if phone_near:
+            self._last_seen_at = ts
+            return True
+
+        if (
+            self._last_seen_at is not None
+            and (ts - self._last_seen_at) <= self.hold_seconds
+        ):
+            return True
+
+        self._last_seen_at = None
+        return False
 
 
 def _box_area(box: Tuple[int, int, int, int]) -> int:
@@ -763,6 +922,17 @@ def classify_near_objects(
     return phone_near, primary_monitor, tuple(highlighted)
 
 
+def format_ai_source_label(result: ActivityResult, with_prefix: bool = True) -> str:
+    """Format posture AI source label for banner/logs (LSTM (xx%), Rules, or HeadDown)."""
+    if result.ai_source == "LSTM" and result.ai_confidence is not None:
+        tag = f"LSTM ({int(round(result.ai_confidence * 100))}%)"
+    elif result.ai_source == "HeadDown":
+        tag = "HeadDown"
+    else:
+        tag = "Rules"
+    return f"AI: {tag}" if with_prefix else tag
+
+
 def draw_preview_overlay(
     frame: np.ndarray,
     seat_id: str,
@@ -856,7 +1026,7 @@ def draw_preview_overlay(
         if result.away_seconds > 0
         else f"Timer: {result.idle_seconds:.1f}s"
     )
-    hint_text = (result.debug_hint or "Facing monitor")[:52]
+    hint_text = (result.debug_hint or "Facing monitor")[:34]
     cv2.putText(
         canvas,
         f"{seat_id} | {result.state.value}: {result.reason} | {timer_text}",
@@ -867,12 +1037,13 @@ def draw_preview_overlay(
         2,
     )
     lock_tag = "LOCKED" if monitor_locked else "AUTO"
+    ai_tag = format_ai_source_label(result, with_prefix=True)
     cv2.putText(
         canvas,
-        f"Hint: {hint_text} | Mon:{lock_tag}",
+        f"Hint: {hint_text} | Mon:{lock_tag} | {ai_tag}",
         (10, 44),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.44,
+        0.42,
         (235, 235, 235),
         1,
     )
@@ -1010,16 +1181,38 @@ def run_detector(config_path: Optional[Path] = None) -> int:
     server_url = str(config.get("server_url", "http://127.0.0.1:8000"))
     purge_seconds = float(config.get("frame_purge_seconds", 5))
     person_conf = max(
-        MIN_PERSON_CONFIDENCE, float(config.get("person_confidence", MIN_PERSON_CONFIDENCE))
+        SCENE_PERSON_CONFIDENCE,
+        float(config.get("scene_person_confidence", SCENE_PERSON_CONFIDENCE)),
     )
-    object_conf = max(
-        MIN_OBJECT_CONFIDENCE, float(config.get("object_confidence", MIN_OBJECT_CONFIDENCE))
+    monitor_conf = max(
+        MIN_MONITOR_CONFIDENCE,
+        float(config.get("monitor_confidence", MIN_MONITOR_CONFIDENCE)),
+    )
+    phone_conf = max(
+        MIN_PHONE_CONFIDENCE,
+        float(config.get("phone_confidence", MIN_PHONE_CONFIDENCE)),
     )
     monitor_roi = parse_monitor_roi(config.get("monitor_roi"))
 
     privacy = PrivacyManager(seat_id=seat_id, frame_purge_seconds=purge_seconds)
-    classifier = ActivityClassifier.from_config(config)
+    lstm_predictor = LSTMPosturePredictor()
+    classifier = ActivityClassifier(
+        demo_mode=bool(config.get("demo_mode", True)),
+        lstm_predictor=lstm_predictor,
+        lstm_confidence_threshold=float(
+            config.get("lstm_confidence_threshold", DEFAULT_LSTM_CONFIDENCE_THRESHOLD)
+        ),
+    )
     monitor_tracker = MonitorTracker()
+    phone_hold = PhoneHoldTracker(hold_seconds=PHONE_HOLD_SECONDS)
+
+    if lstm_predictor.is_available:
+        print(
+            f"[Detector] LSTM posture model loaded on CPU "
+            f"(seq_len={lstm_predictor.seq_len}, classes={len(lstm_predictor.classes)})."
+        )
+    else:
+        print("[Detector] LSTM model files missing/unavailable; using geometric rules fallback.")
 
     print("[Detector] Loading YOLOv8n and MediaPipe Pose...")
     yolo_source = str(YOLO_MODEL_PATH) if YOLO_MODEL_PATH.exists() else "yolov8n.pt"
@@ -1062,15 +1255,17 @@ def run_detector(config_path: Optional[Path] = None) -> int:
 
             secret_id = privacy.get_secret_id()
 
-            # Run YOLOv8n (imgsz=320) every 3rd frame and reuse latest boxes in between
+            # Run YOLOv8n (imgsz=640) every 3rd frame and reuse latest boxes in between
             ran_yolo = (frame_idx % YOLO_DETECT_INTERVAL) == 0
             if ran_yolo:
                 last_detections = detect_scene_objects(
                     yolo_model,
                     proc_frame,
                     person_conf_threshold=person_conf,
-                    object_conf_threshold=object_conf,
+                    object_conf_threshold=monitor_conf,
                     imgsz=YOLO_IMGSZ,
+                    phone_conf_threshold=phone_conf,
+                    enable_person_crop=True,
                 )
                 tracked_monitor = monitor_tracker.update(
                     last_detections.monitors,
@@ -1102,6 +1297,7 @@ def run_detector(config_path: Optional[Path] = None) -> int:
                 frame=proc_frame,
                 monitor_roi=monitor_roi,
             )
+            effective_phone_near = phone_hold.update(phone_near, person_detected)
             monitor_obj = tracked_monitor
             monitor_detected, monitor_dx, monitor_dy = compute_monitor_offset(
                 monitor_obj, raw_keypoints, person_box, proc_frame.shape
@@ -1110,7 +1306,7 @@ def run_detector(config_path: Optional[Path] = None) -> int:
             result = classifier.update(
                 person_detected=person_detected,
                 landmarks=landmarks,
-                phone_detected=phone_near,
+                phone_detected=effective_phone_near,
                 monitor_detected=monitor_detected,
                 monitor_dx=monitor_dx,
                 monitor_dy=monitor_dy,
@@ -1127,9 +1323,11 @@ def run_detector(config_path: Optional[Path] = None) -> int:
                 result.state != last_state or result.reason != last_reason
             )
             if (now - last_print_time) >= 1.0 or state_or_reason_changed:
+                ai_tag = format_ai_source_label(result, with_prefix=False)
                 print(
                     f"[BusinessSaver] SecretID={secret_id} | "
                     f"Status={result.state.value} ({result.reason}) | "
+                    f"AI={ai_tag} | "
                     f"Hint={result.debug_hint} | "
                     f"Latency={latency_ms:.0f}ms | RAM buffer count={ram_count}"
                 )

@@ -137,18 +137,18 @@ def test_monitor_facing_and_no_monitor_fallback() -> None:
         == ActivityState.GREEN
     )
 
-    # Turned left away from right-side monitor -> flush 5-frame smoother -> YELLOW -> RED
+    # Turned left away from right-side monitor -> flush 5-kp + 7-posture smoothers -> YELLOW -> RED
     turned_left = side_right.copy()
     turned_left[0, 0] = 0.23
     turned_left[2, 2] = 0.90
     turned_left[2, 0] = 0.32
-    for step in range(5):
+    for step in range(9):
         clf.update(
             True, turned_left, timestamp=5.0 + 0.1 * step, monitor_detected=True, monitor_dx=0.40
         )
-    res_y = clf.update(True, turned_left, timestamp=8.6, monitor_detected=True, monitor_dx=0.40)
+    res_y = clf.update(True, turned_left, timestamp=9.0, monitor_detected=True, monitor_dx=0.40)
     assert res_y.state == ActivityState.YELLOW and res_y.reason == "Looking Away / Turned"
-    res_r = clf.update(True, turned_left, timestamp=15.6, monitor_detected=True, monitor_dx=0.40)
+    res_r = clf.update(True, turned_left, timestamp=16.0, monitor_detected=True, monitor_dx=0.40)
     assert res_r.state == ActivityState.RED and res_r.reason == "Looking Away / Turned"
 
     # No monitor visible fallback -> front-facing stays GREEN
